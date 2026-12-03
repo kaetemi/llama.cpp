@@ -1787,7 +1787,7 @@ server_tokens tokenize_prompt_chunks(const llama_vocab * vocab, mtmd_context * m
             std::vector<raw_buffer> files;
             files.push_back(base64_decode(media->get<std::string>()));
 
-            const server_tokens toks = process_mtmd_prompt(mctx, mtmd_default_marker(), files, init_opt, is_placeholder, false);
+            const server_tokens toks = process_mtmd_prompt(mctx, get_media_marker(), files, init_opt, is_placeholder, false);
             result.push_back_range(toks, 0, toks.size());
         }
 

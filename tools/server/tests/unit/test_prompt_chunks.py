@@ -1,5 +1,7 @@
 import pytest
 from utils import *
+import base64
+import requests
 
 server = ServerPreset.tinyllama2()
 
@@ -525,3 +527,57 @@ def test_chunks_no_context_shift():
     })
     assert res.status_code == 200
     assert res.body["tokens_predicted"] == 300
+
+
+IMG_URL_CAT = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/91_cat.png"
+IMG_URL_TRUCK = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+
+
+def get_img_base64(url: str) -> str:
+    response = requests.get(url)
+    response.raise_for_status()
+    return base64.b64encode(response.content).decode("utf-8")
+
+
+def test_chunks_media():
+    global server
+    # tinygemma3 is a small multimodal model, see test_slot_save.py
+    server = ServerPreset.tinygemma3()
+    server.n_slots = 1
+    server.n_ctx = 2048
+    server.temperature = 0.0
+    # the context can only shift with the full SWA cache
+    server.swa_full = True
+    server.start()
+
+    cat   = {"id": "cat",   "media": get_img_base64(IMG_URL_CAT)}
+    truck = {"id": "truck", "media": get_img_base64(IMG_URL_TRUCK)}
+
+    chunks = ["What is this:\n", cat, "\nAnd this:\n", truck, "\nAnswer:"]
+
+    # a media chunk is the image with the tokens that the model puts around it
+    res_tok = tokenize(chunks, add_special=True)
+    n = n_tokens(res_tok)
+    assert n[1] > 1 and n[1] == n[3]
+    assert res_tok["n_tokens"] == 1 + sum(n)
+    assert "tokens" not in res_tok["prompt_chunks"][1]
+    assert len(res_tok["tokens"]) < res_tok["n_tokens"]
+
+    res = completion(chunks)
+    assert n_tokens(res) == n
+    assert res["tokens_evaluated"] == 1 + sum(n)
+    assert n_cached(res) == [0, 0, 0, 0, 0]
+
+    res = completion(chunks)
+    assert res["timings"]["prompt_n"] == 1
+
+    # the same image again is found by its content: without the first image, the second one moves
+    res = completion([chunks[0], chunks[2], truck, chunks[4]])
+    assert n_cached(res) == [n[0], n[2], n[3], n[4] - 1]
+    assert res["timings"]["prompt_n"] == 1
+
+    # another image at the place of the cached one is evaluated
+    res = completion([chunks[0], chunks[2], cat, chunks[4]])
+    assert n_cached(res)[:2] == [n[0], n[2]]
+    assert n_cached(res)[2] < n[1]
+    assert n_cached(res)[3] == 0
