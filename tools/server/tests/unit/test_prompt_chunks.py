@@ -581,3 +581,62 @@ def test_chunks_media():
     assert n_cached(res)[:2] == [n[0], n[2]]
     assert n_cached(res)[2] < n[1]
     assert n_cached(res)[3] == 0
+
+
+def test_chunks_cannot_shift():
+    global server
+    # sliding window attention: without the full cache the context cannot shift
+    server = ServerPreset.tinygemma3()
+    server.n_slots = 1
+    server.temperature = 0.0
+    server.start()
+
+    res = completion(LINES[:4])
+    n = n_tokens(res)
+
+    # the prompt is reused up to the removed chunk, as with a prompt that is not chunked
+    res = completion([LINES[0], LINES[2], LINES[3]])
+    assert n_tokens(res) == [n[0], n[2], n[3]]
+    assert n_cached(res)[0] <= n[0]
+    assert n_cached(res)[1:] == [0, 0]
+    assert res["timings"]["prompt_n"] >= n[2] + n[3]
+    assert len(res["content"]) > 0
+
+    res_ref = completion([LINES[0], LINES[2], LINES[3]], cache_prompt=False)
+    assert res_ref["content"] == res["content"]
+
+
+def test_chunks_idle_slot():
+    global server
+    # with a unified KV cache, an idle slot is moved to the prompt cache when another slot starts a task
+    server.n_slots = 2
+    server.kv_unified = True
+    server.cache_ram = 100
+    server.start()
+
+    res = completion(LINES[:4])
+    n = n_tokens(res)
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+
+    # a chunked prompt is not found in the prompt cache, so it stays in its slot
+    res = completion([LINES[0], LINES[2], LINES[3]])
+    assert n_cached(res) == [n[0], n[2], n[3] - 1]
+    assert res["timings"]["prompt_n"] == 1
+
+    # the state of the other slot is kept when a chunked prompt takes its place
+    res = completion(LINES[:2], id_slot=1)
+    assert res["timings"]["prompt_n"] == res["tokens_evaluated"]
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "What is the capital of France?",
+        "id_slot": 1,
+        "cache_prompt": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["prompt_n"] == 1

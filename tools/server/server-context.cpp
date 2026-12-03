@@ -1855,6 +1855,11 @@ private:
         }
 
         for (auto & slot : slots) {
+            // a chunked prompt is not taken back from the prompt cache, it stays in its slot
+            if (slot.prompt.tokens.has_chunks()) {
+                continue;
+            }
+
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
@@ -3092,9 +3097,16 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    // the prompt cache compares prefixes, it cannot tell what a chunked prompt keeps of a state
-                    if (plan.update_cache && prompt_cache && !task.tokens.has_chunks()) {
-                        update_prompt_cache(*slot, task);
+                    if (plan.update_cache && prompt_cache) {
+                        if (!task.tokens.has_chunks()) {
+                            update_prompt_cache(*slot, task);
+                        } else if (!slot->prompt.tokens.has_chunks()) {
+                            // the prompt cache compares prefixes, it cannot tell what a chunked prompt keeps of a state
+                            // so nothing is loaded for it, but the state that it replaces is kept for others
+                            if (slot->prompt_save(*prompt_cache)) {
+                                prompt_cache->update();
+                            }
+                        }
                     }
 
                     if (task.is_parent()) {

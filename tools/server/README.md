@@ -555,7 +555,7 @@ Note for `multimodal_data` in JSON object prompts. This should be an array of st
   - Chunks are moved by shifting positions in the KV cache, which loses a little precision each time, more with the default 16-bit cache type than with `--cache-type-k f32`. Removing several chunks in one request is one shift.
   - The context is never shifted while generating, also with `--context-shift`: generation stops when the context is full.
   - If the context cannot shift (multimodal position encodings, sliding window attention, recurrent models), the prompt is reused up to the first removed chunk.
-  - The prompt cache (`--cache-ram`) is not used for these requests. With more than one slot, use `id_slot` to stay on the slot that has the chunks.
+  - The prompt cache (`--cache-ram`) is not used for these requests, and a slot with a chunked prompt is not moved to it while the slot is idle. With more than one slot, use `id_slot` to stay on the slot that has the chunks.
   - Saving a slot saves its chunks, see `/slots/{id_slot}?action=save`.
 
 `temperature`: Adjust the randomness of the generated text. Default: `0.8`
