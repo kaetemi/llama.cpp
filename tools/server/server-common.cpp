@@ -20,6 +20,7 @@
 #include <sstream>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <cstring>
 #include <type_traits>
 #include <atomic>
@@ -426,7 +427,9 @@ static inline raw_buffer base64_decode(const std::string & encoded_string) {
 
 namespace {
 
-constexpr uint32_t SERVER_TOKENS_STATE_VERSION = 1;
+// version 2 adds the chunks of a chunked prompt, it is only written for a prompt that has them
+constexpr uint32_t SERVER_TOKENS_STATE_VERSION        = 1;
+constexpr uint32_t SERVER_TOKENS_STATE_VERSION_CHUNKS = 2;
 
 uint32_t server_tokens_state_u32(size_t value) {
     if (value > std::numeric_limits<uint32_t>::max()) {
@@ -718,9 +721,17 @@ const llama_tokens & server_tokens::get_tokens() const {
 std::vector<char> server_tokens::serialize() const {
     static_assert(sizeof(llama_token) == sizeof(uint32_t), "unexpected llama_token size");
 
+    // the chunks that are complete, a prompt that was not processed to its end has more
+    std::vector<const server_chunk *> chunks_done;
+    for (const auto & chunk : chunks) {
+        if (chunk.idx + chunk.n_tokens <= tokens.size()) {
+            chunks_done.push_back(&chunk);
+        }
+    }
+
     server_tokens_state_writer writer;
     writer.write((llama_token) LLAMA_TOKEN_NULL);
-    writer.write(SERVER_TOKENS_STATE_VERSION);
+    writer.write(chunks_done.empty() ? SERVER_TOKENS_STATE_VERSION : SERVER_TOKENS_STATE_VERSION_CHUNKS);
     writer.write(tokens);
 
     std::vector<uint32_t> media_keys;
@@ -732,6 +743,17 @@ std::vector<char> server_tokens::serialize() const {
 
     for (const auto & item : map_idx_to_media) {
         writer.write_media_chunk(item.second.get());
+    }
+
+    if (!chunks_done.empty()) {
+        writer.write(server_tokens_state_u32(chunks_done.size()));
+        for (const auto * chunk : chunks_done) {
+            writer.write(std::vector<char>(chunk->id.begin(), chunk->id.end()));
+            writer.write((uint32_t) chunk->kind);
+            writer.write(server_tokens_state_u32(chunk->idx));
+            writer.write(server_tokens_state_u32(chunk->n_tokens));
+            writer.write(std::vector<char>(chunk->source.begin(), chunk->source.end()));
+        }
     }
 
     return writer.take();
@@ -747,7 +769,8 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
 
     server_tokens_state_reader reader(reinterpret_cast<const char *>(packed.data()), packed.size() * sizeof(llama_token));
     reader.read<llama_token>(); // format marker
-    if (reader.read<uint32_t>() != SERVER_TOKENS_STATE_VERSION) {
+    const uint32_t version = reader.read<uint32_t>();
+    if (version != SERVER_TOKENS_STATE_VERSION && version != SERVER_TOKENS_STATE_VERSION_CHUNKS) {
         throw std::runtime_error("Unsupported server tokens state version");
     }
 
@@ -779,6 +802,38 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
     result.hashes.clear();
     result.update_hashes();
 
+    if (version == SERVER_TOKENS_STATE_VERSION_CHUNKS) {
+        const uint32_t n_chunks = reader.read<uint32_t>();
+
+        std::vector<server_chunk> chunks;
+        for (uint32_t i = 0; i < n_chunks; i++) {
+            server_chunk chunk;
+
+            const std::vector<char> id = reader.read_vector<char>();
+            chunk.id.assign(id.begin(), id.end());
+
+            const uint32_t kind = reader.read<uint32_t>();
+            if (kind > server_chunk::KIND_MEDIA) {
+                throw std::runtime_error("Invalid chunk in server tokens state");
+            }
+            chunk.kind     = (server_chunk::kind_t) kind;
+            chunk.idx      = reader.read<uint32_t>();
+            chunk.n_tokens = reader.read<uint32_t>();
+
+            if (chunk.idx > tokens.size() || chunk.n_tokens > tokens.size() - chunk.idx) {
+                throw std::runtime_error("Invalid chunk in server tokens state");
+            }
+
+            const std::vector<char> source = reader.read_vector<char>();
+            chunk.source.assign(source.begin(), source.end());
+
+            chunks.push_back(std::move(chunk));
+        }
+
+        // throws if the chunks are not in order
+        result.set_chunks(std::move(chunks));
+    }
+
     if (reader.remaining() >= sizeof(llama_token)) {
         throw std::runtime_error("Trailing data in server tokens state");
     }
@@ -805,6 +860,9 @@ void server_tokens::set_token(llama_pos pos, llama_token id) {
 
 void server_tokens::keep_first(size_t n) {
     GGML_ASSERT(n <= tokens.size());
+    while (!chunks.empty() && chunks.back().idx + chunks.back().n_tokens > n) {
+        chunks.pop_back();
+    }
     if (has_mtmd) {
         if (n == tokens.size()) {
             return; // nothing to do
@@ -1010,12 +1068,380 @@ server_tokens server_tokens::clone() const {
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
     res.hashes   = hashes;
+    res.chunks   = chunks;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;
+}
+
+void server_tokens::push_back_range(const server_tokens & other, size_t idx, size_t n) {
+    GGML_ASSERT(idx <= other.tokens.size() && n <= other.tokens.size() - idx);
+
+    const size_t start_idx = tokens.size();
+
+    // the media chunks first, the tokens are only added when all of them fit in the range
+    std::vector<std::pair<size_t, mtmd::input_chunk_ptr>> media;
+    for (size_t i = idx; i < idx + n; ) {
+        if (other.tokens[i] != LLAMA_TOKEN_NULL) {
+            i++;
+            continue;
+        }
+
+        const auto it = other.map_idx_to_media.find(i);
+        if (it == other.map_idx_to_media.end()) {
+            throw std::runtime_error("Cannot copy a part of a media chunk");
+        }
+
+        const size_t n_tok = mtmd_input_chunk_get_n_tokens(it->second.get());
+        if (n_tok == 0 || n_tok > idx + n - i) {
+            throw std::runtime_error("Cannot copy a part of a media chunk");
+        }
+
+        GGML_ASSERT(has_mtmd);
+        media.emplace_back(start_idx + (i - idx), mtmd::input_chunk_ptr(mtmd_input_chunk_copy(it->second.get())));
+        i += n_tok;
+    }
+
+    tokens.insert(tokens.end(), other.tokens.begin() + idx, other.tokens.begin() + idx + n);
+    for (auto & item : media) {
+        map_idx_to_media[item.first] = std::move(item.second);
+    }
+
+    update_hashes();
+}
+
+size_t server_tokens::get_common_range(size_t idx, const server_tokens & b, size_t idx_b, size_t n_max) const {
+    size_t n = 0;
+
+    while (n < n_max && idx + n < tokens.size() && idx_b + n < b.tokens.size()) {
+        const llama_token ta =   tokens[idx   + n];
+        const llama_token tb = b.tokens[idx_b + n];
+
+        if (ta != tb) {
+            break;
+        }
+
+        if (ta != LLAMA_TOKEN_NULL) {
+            n++;
+            continue;
+        }
+
+        // a media chunk has to start here in both, a range can start in the middle of one
+        const auto it_a =   map_idx_to_media.find(idx   + n);
+        const auto it_b = b.map_idx_to_media.find(idx_b + n);
+        if (it_a == map_idx_to_media.end() || it_b == b.map_idx_to_media.end()) {
+            break;
+        }
+
+        const size_t n_tok_a = mtmd_input_chunk_get_n_tokens(it_a->second.get());
+        const size_t n_tok_b = mtmd_input_chunk_get_n_tokens(it_b->second.get());
+
+        const std::string id_a = mtmd_input_chunk_get_id(it_a->second.get());
+        const std::string id_b = mtmd_input_chunk_get_id(it_b->second.get());
+
+        if (n_tok_a == 0 || n_tok_a != n_tok_b || id_a != id_b || n_tok_a > n_max - n) {
+            break;
+        }
+
+        n += n_tok_a;
+    }
+
+    return n;
+}
+
+void server_tokens::set_chunks(std::vector<server_chunk> chunks_new) {
+    size_t idx_end = 0;
+    for (const auto & chunk : chunks_new) {
+        if (chunk.idx < idx_end) {
+            throw std::runtime_error("The chunks of a prompt must be in order");
+        }
+        idx_end = chunk.idx + chunk.n_tokens;
+    }
+
+    chunks = std::move(chunks_new);
+}
+
+void server_tokens::trim_chunks() {
+    while (!chunks.empty() && chunks.back().idx + chunks.back().n_tokens > tokens.size()) {
+        chunks.pop_back();
+    }
+}
+
+void server_tokens::keep_ranges(const std::vector<server_chunk_reuse::range> & ranges) {
+    server_tokens res;
+    res.has_mtmd = has_mtmd;
+
+    for (const auto & r : ranges) {
+        GGML_ASSERT(r.idx_new == res.size());
+        res.push_back_range(*this, r.idx_old, r.n);
+    }
+
+    *this = std::move(res);
+}
+
+// how much of a text chunk the tokens of the cache spell, from the token idx_cache on
+// tokens: the prompt with the chunk, as the tokenizer gave it
+// returns the number of tokens of the cache and of the chunk up to the last place where both have a token boundary
+static std::pair<size_t, size_t> reuse_chunk_text(
+        const server_chunk_vocab & vocab,
+        const server_tokens & cache,
+        size_t idx_cache,
+        const server_tokens & tokens,
+        const server_chunk & chunk) {
+    // the text as the tokens of the chunk spell it
+    // this is not the text that the client sent: it can have a space prefix, or be normalized
+    std::string text;
+
+    // for each byte of the text: the token of the chunk that starts there, the special token it belongs to
+    std::vector<int32_t>     starts;
+    std::vector<llama_token> specials;
+
+    for (size_t i = 0; i < chunk.n_tokens; i++) {
+        const llama_token token = tokens[chunk.idx + i];
+        if (token == LLAMA_TOKEN_NULL) {
+            return { 0, 0 };
+        }
+
+        const std::string piece = vocab.piece(token);
+        if (piece.empty()) {
+            // the token cannot be told apart from no token at all
+            return { 0, 0 };
+        }
+
+        text += piece;
+        starts.resize(text.size(), -1);
+        starts[text.size() - piece.size()] = (int32_t) i;
+        specials.resize(text.size(), vocab.is_special(token) ? token : LLAMA_TOKEN_NULL);
+    }
+
+    size_t n_cache = 0;
+    size_t n_chunk = 0;
+
+    size_t off = 0;
+    for (size_t i = idx_cache; i < cache.size() && off < text.size(); i++) {
+        const llama_token token = cache[i];
+        if (token == LLAMA_TOKEN_NULL) {
+            break;
+        }
+
+        const std::string piece = vocab.piece(token);
+        if (piece.empty() || piece.size() > text.size() - off || text.compare(off, piece.size(), piece) != 0) {
+            break;
+        }
+
+        // a special token is not the same as the text that spells it
+        bool ok = true;
+        if (vocab.is_special(token)) {
+            ok = starts[off] >= 0 && specials[off] == token;
+        } else {
+            for (size_t k = off; k < off + piece.size() && ok; k++) {
+                ok = specials[k] == LLAMA_TOKEN_NULL;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+
+        off += piece.size();
+
+        if (off == text.size() || starts[off] >= 0) {
+            n_cache = i + 1 - idx_cache;
+            n_chunk = off == text.size() ? chunk.n_tokens : (size_t) starts[off];
+        }
+    }
+
+    return { n_cache, n_chunk };
+}
+
+server_chunk_reuse server_tokens::reuse_chunks(const server_chunk_vocab & vocab, const server_tokens & cache) {
+    server_chunk_reuse reuse;
+    reuse.n_cache = cache.size();
+
+    if (chunks.empty()) {
+        return reuse;
+    }
+
+    // the chunks of the cache that are complete
+    std::vector<const server_chunk *> cached;
+    for (const auto & chunk : cache.chunks) {
+        if (chunk.idx + chunk.n_tokens <= cache.size()) {
+            cached.push_back(&chunk);
+        }
+    }
+
+    // this prompt is built again, with the tokens of the cache where they are kept
+    server_tokens res;
+    res.has_mtmd = has_mtmd;
+
+    // keep the tokens [idx_old, idx_old + n) of the cache, as the next tokens of this prompt
+    const auto keep = [&](size_t idx_old, size_t n) {
+        if (n == 0) {
+            return;
+        }
+
+        const size_t idx_new = res.size();
+        if (!reuse.ranges.empty()) {
+            auto & last = reuse.ranges.back();
+            if (last.idx_old + last.n == idx_old && last.idx_new + last.n == idx_new) {
+                last.n += n;
+                return;
+            }
+        }
+
+        reuse.ranges.push_back({ idx_old, idx_new, n });
+    };
+
+    // the tokens of the cache before this index are kept or removed
+    size_t idx_cache = 0;
+
+    // false once nothing more is taken from the cache
+    bool is_reusing = true;
+
+    // the tokens before the first chunk (BOS) are not part of a chunk, they are kept as they are or not at all
+    const size_t n_head = chunks.front().idx;
+    if (n_head > 0) {
+        if (cache.get_common_range(0, *this, 0, n_head) == n_head) {
+            keep(0, n_head);
+            idx_cache = n_head;
+        } else {
+            is_reusing = false;
+        }
+        res.push_back_range(*this, 0, n_head);
+    }
+
+    std::vector<server_chunk> chunks_res;
+
+    for (const server_chunk & chunk : chunks) {
+        server_chunk cur = chunk;
+        cur.idx = res.size();
+
+        if (chunk.recompute) {
+            is_reusing = false;
+        }
+
+        // the tokens of the chunk are in res
+        bool is_done = false;
+
+        if (is_reusing && chunk.n_tokens > 0) {
+            // the first token of the cache is only kept as the first token
+            const bool is_first = res.empty();
+
+            const auto is_equal = [&](const server_chunk & other) {
+                return other.n_tokens == chunk.n_tokens &&
+                    cache.get_common_range(other.idx, *this, chunk.idx, chunk.n_tokens) == chunk.n_tokens;
+            };
+
+            // a cached chunk: the one with the same id, otherwise the first one with the same content
+            const server_chunk * same_id = nullptr;
+            const server_chunk * match   = nullptr;
+
+            if (!chunk.id.empty()) {
+                for (const auto * other : cached) {
+                    if (other->idx >= idx_cache && other->id == chunk.id) {
+                        same_id = other;
+                        break;
+                    }
+                }
+            }
+
+            for (const auto * other : cached) {
+                if (other->idx < idx_cache || (is_first && other->idx != 0)) {
+                    continue;
+                }
+                if (same_id ? other != same_id : !chunk.id.empty() && !other->id.empty()) {
+                    // another chunk according to the client
+                    continue;
+                }
+                if ((!chunk.source.empty() && chunk.source == other->source) || is_equal(*other)) {
+                    match = other;
+                    break;
+                }
+            }
+
+            if (match) {
+                keep(match->idx, match->n_tokens);
+
+                // equal tokens are taken from this prompt: the media chunks of the cache hold no data
+                if (is_equal(*match)) {
+                    res.push_back_range(*this, chunk.idx, chunk.n_tokens);
+                } else {
+                    res.push_back_range(cache, match->idx, match->n_tokens);
+                }
+
+                idx_cache = match->idx + match->n_tokens;
+                is_done   = true;
+            } else {
+                // the cached tokens at the current place, or at the chunk with the same id when it has changed
+                const size_t idx_start = same_id ? same_id->idx : idx_cache;
+
+                // tokens of the cache to keep, and the tokens of the chunk that they replace
+                size_t n_cache = 0;
+                size_t n_chunk = 0;
+
+                // equal tokens are taken from this prompt, see above
+                bool is_equal_tokens = true;
+
+                if (!is_first || idx_start == 0) {
+                    n_cache = cache.get_common_range(idx_start, *this, chunk.idx, chunk.n_tokens);
+                    n_chunk = n_cache;
+
+                    if (n_chunk < chunk.n_tokens && chunk.kind == server_chunk::KIND_TEXT) {
+                        const auto n_text = reuse_chunk_text(vocab, cache, idx_start, *this, chunk);
+                        if (n_text.second > n_chunk) {
+                            n_cache = n_text.first;
+                            n_chunk = n_text.second;
+                            is_equal_tokens = false;
+                        }
+                    }
+                }
+
+                if (n_cache > 0) {
+                    keep(idx_start, n_cache);
+                    if (is_equal_tokens) {
+                        res.push_back_range(*this, chunk.idx, n_chunk);
+                    } else {
+                        res.push_back_range(cache, idx_start, n_cache);
+                    }
+                    res.push_back_range(*this, chunk.idx + n_chunk, chunk.n_tokens - n_chunk);
+
+                    idx_cache = idx_start + n_cache;
+                    is_done   = true;
+                }
+
+                // the rest of the chunk has to be evaluated, so does everything after it
+                if (n_chunk < chunk.n_tokens) {
+                    is_reusing = false;
+                }
+            }
+        }
+
+        if (!is_done) {
+            res.push_back_range(*this, chunk.idx, chunk.n_tokens);
+        }
+
+        cur.n_tokens = res.size() - cur.idx;
+        chunks_res.push_back(std::move(cur));
+    }
+
+    res.chunks = std::move(chunks_res);
+
+    *this = std::move(res);
+
+    return reuse;
+}
+
+server_chunk_vocab::server_chunk_vocab(const llama_vocab * vocab) {
+    piece = [vocab](llama_token token) {
+        return common_token_to_piece(vocab, token, true);
+    };
+
+    // the tokens that the tokenizer only gives with parse_special
+    is_special = [vocab](llama_token token) {
+        return (llama_vocab_get_attr(vocab, token) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+    };
 }
 
 //
@@ -1150,7 +1576,8 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        bool add_special) {
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
@@ -1170,7 +1597,7 @@ server_tokens process_mtmd_prompt(
     mtmd_input_text inp_txt = {
         prompt.data(),
         prompt.size(),
-        /* add_special */   true,
+        /* add_special */   add_special,
         /* parse_special */ true,
     };
     mtmd::input_chunks chunks(mtmd_input_chunks_init());
@@ -1244,6 +1671,199 @@ std::vector<server_tokens> tokenize_input_prompts(const llama_vocab * vocab, mtm
         throw std::invalid_argument("\"prompt\" must not be empty");
     }
     return result;
+}
+
+server_tokens tokenize_prompt_chunks(const llama_vocab * vocab, mtmd_context * mctx, const json & json_chunks, bool add_special, const mtmd_helper_init_opt & init_opt, bool is_placeholder) {
+    if (!json_chunks.is_array() || json_chunks.empty()) {
+        throw std::invalid_argument("\"prompt_chunks\" must be a non-empty array");
+    }
+
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    server_tokens result;
+    result.has_mtmd = mctx != nullptr;
+
+    // BOS is not part of a chunk, so that it stays when the first chunk is removed
+    if (add_special && llama_vocab_get_add_bos(vocab) && llama_vocab_bos(vocab) != LLAMA_TOKEN_NULL) {
+        result.push_back(llama_vocab_bos(vocab));
+    }
+
+    std::vector<server_chunk> chunks;
+    std::set<std::string>     ids;
+
+    // no text or tokens yet: the next text is the start of the input for the tokenizer
+    bool is_start = true;
+
+    for (const auto & el : json_chunks) {
+        server_chunk chunk;
+        chunk.idx = result.size();
+
+        // exactly one of these is set
+        const json * text   = nullptr;
+        const json * tokens = nullptr;
+        const json * media  = nullptr;
+
+        bool parse_special = false;
+
+        if (el.is_string()) {
+            text = &el;
+        } else if (el.is_array()) {
+            tokens = &el;
+        } else if (el.is_object()) {
+            if (el.contains("id")) {
+                const auto & id = el.at("id");
+                if (id.is_string()) {
+                    chunk.id = id.get<std::string>();
+                } else if (id.is_number_integer()) {
+                    chunk.id = std::to_string(id.get<int64_t>());
+                } else {
+                    throw std::invalid_argument("the \"id\" of a prompt chunk must be a string or an integer");
+                }
+                if (chunk.id.empty()) {
+                    throw std::invalid_argument("the \"id\" of a prompt chunk must not be empty");
+                }
+                if (!ids.insert(chunk.id).second) {
+                    throw std::invalid_argument("the \"id\" of a prompt chunk must be unique: " + chunk.id);
+                }
+            }
+
+            text   = el.contains("text")   ? &el.at("text")   : nullptr;
+            tokens = el.contains("tokens") ? &el.at("tokens") : nullptr;
+            media  = el.contains("media")  ? &el.at("media")  : nullptr;
+
+            if ((text != nullptr) + (tokens != nullptr) + (media != nullptr) != 1) {
+                throw std::invalid_argument("a prompt chunk must have exactly one of \"text\", \"tokens\" and \"media\"");
+            }
+
+            parse_special   = json_value(el, "parse_special", false);
+            chunk.recompute = json_value(el, "recompute",     false);
+        } else {
+            throw std::invalid_argument("a prompt chunk must be a string, a list of tokens or an object");
+        }
+
+        if (text) {
+            if (!text->is_string()) {
+                throw std::invalid_argument("the \"text\" of a prompt chunk must be a string");
+            }
+            const std::string str = text->get<std::string>();
+
+            chunk.kind = server_chunk::KIND_TEXT;
+
+            // the same text is the same chunk wherever it is in the prompt, so the start of the input is not part of the hash
+            const std::string source = std::string(parse_special ? "text:special:" : "text:plain:") + str;
+            const auto hash = hash_sha256(source.data(), source.size());
+            chunk.source.assign(hash.begin(), hash.end());
+
+            result.insert(common_tokenize(vocab, str, false, parse_special, !is_start));
+        } else if (tokens) {
+            if (!json_is_array_of_numbers(*tokens)) {
+                throw std::invalid_argument("the \"tokens\" of a prompt chunk must be a list of tokens");
+            }
+
+            chunk.kind = server_chunk::KIND_TOKENS;
+
+            llama_tokens toks;
+            toks.reserve(tokens->size());
+            for (const auto & tok : *tokens) {
+                const int64_t id = tok.get<int64_t>();
+                if (id < 0 || id >= n_vocab) {
+                    throw std::invalid_argument("invalid token in a prompt chunk: " + std::to_string(id));
+                }
+                toks.push_back((llama_token) id);
+            }
+
+            result.insert(toks);
+        } else {
+            if (!media->is_string()) {
+                throw std::invalid_argument("the \"media\" of a prompt chunk must be a base64 string");
+            }
+            if (mctx == nullptr) {
+                throw std::invalid_argument("a prompt chunk has media, but the model does not support multimodal requests");
+            }
+
+            chunk.kind = server_chunk::KIND_MEDIA;
+
+            // one chunk for the media and the tokens that the model wraps it in
+            std::vector<raw_buffer> files;
+            files.push_back(base64_decode(media->get<std::string>()));
+
+            const server_tokens toks = process_mtmd_prompt(mctx, mtmd_default_marker(), files, init_opt, is_placeholder, false);
+            result.push_back_range(toks, 0, toks.size());
+        }
+
+        chunk.n_tokens = result.size() - chunk.idx;
+
+        is_start = is_start && chunk.n_tokens == 0;
+
+        chunks.push_back(std::move(chunk));
+    }
+
+    result.set_chunks(std::move(chunks));
+
+    return result;
+}
+
+json format_tokens_response(const llama_vocab * vocab, const llama_tokens & tokens, bool with_pieces) {
+    if (!with_pieces) {
+        return tokens;
+    }
+
+    json res = json::array();
+
+    for (const auto & token : tokens) {
+        std::string piece = common_token_to_piece(vocab, token);
+        json piece_json;
+
+        // Check if the piece is valid UTF-8
+        if (is_valid_utf8(piece)) {
+            piece_json = piece;
+        } else {
+            // If not valid UTF-8, store as array of byte values
+            piece_json = json::array();
+            for (unsigned char c : piece) {
+                piece_json.push_back(static_cast<int>(c));
+            }
+        }
+
+        res.push_back({
+            {"id", token},
+            {"piece", piece_json}
+        });
+    }
+
+    return res;
+}
+
+json format_prompt_chunks(const server_tokens & tokens, int32_t n_cached, bool with_tokens) {
+    json res = json::array();
+
+    for (const auto & chunk : tokens.get_chunks()) {
+        json item = json::object();
+
+        if (!chunk.id.empty()) {
+            item["id"] = chunk.id;
+        }
+
+        item["n_tokens"] = chunk.n_tokens;
+
+        if (n_cached >= 0) {
+            const size_t n = std::max<size_t>((size_t) n_cached, chunk.idx) - chunk.idx;
+            item["n_cached"] = std::min(n, chunk.n_tokens);
+        }
+
+        if (with_tokens && chunk.kind != server_chunk::KIND_MEDIA && chunk.idx + chunk.n_tokens <= tokens.size()) {
+            llama_tokens toks;
+            toks.reserve(chunk.n_tokens);
+            for (size_t i = chunk.idx; i < chunk.idx + chunk.n_tokens; i++) {
+                toks.push_back(tokens[i]);
+            }
+            item["tokens"] = std::move(toks);
+        }
+
+        res.push_back(std::move(item));
+    }
+
+    return res;
 }
 
 //

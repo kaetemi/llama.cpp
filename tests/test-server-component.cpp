@@ -234,6 +234,508 @@ static void test_server_tokens_prefix_hashes(testing & t) {
     }
 }
 
+//
+// chunked prompts
+//
+
+namespace {
+
+// a prompt for the chunk tests: BOS if has_bos, then the chunks
+struct chunk_def {
+    std::string  id;
+    llama_tokens tokens;
+    std::string  source; // set for a text chunk
+    bool         recompute = false;
+};
+
+constexpr llama_token TOK_BOS     = 1;
+constexpr llama_token TOK_HELLO   = 1000; // "Hello"
+constexpr llama_token TOK_WORLD   = 1001; // " world"
+constexpr llama_token TOK_NL      = 1002; // "\n"
+constexpr llama_token TOK_HE      = 1003; // "He"
+constexpr llama_token TOK_LLO     = 1004; // "llo"
+constexpr llama_token TOK_WOR     = 1005; // " wor"
+constexpr llama_token TOK_LD      = 1006; // "ld"
+constexpr llama_token TOK_SPECIAL = 1007; // "<sp>", a special token
+constexpr llama_token TOK_THERE   = 1008; // " there"
+constexpr llama_token TOK_HELP    = 1009; // "Help"
+
+// tokens below 256 are single bytes
+server_chunk_vocab chunk_vocab() {
+    server_chunk_vocab vocab;
+    vocab.piece = [](llama_token token) -> std::string {
+        switch (token) {
+            case TOK_BOS:     return "<s>";
+            case TOK_HELLO:   return "Hello";
+            case TOK_WORLD:   return " world";
+            case TOK_NL:      return "\n";
+            case TOK_HE:      return "He";
+            case TOK_LLO:     return "llo";
+            case TOK_WOR:     return " wor";
+            case TOK_LD:      return "ld";
+            case TOK_SPECIAL: return "<sp>";
+            case TOK_THERE:   return " there";
+            case TOK_HELP:    return "Help";
+            default:          return std::string(1, (char) token);
+        }
+    };
+    vocab.is_special = [](llama_token token) {
+        return token == TOK_BOS || token == TOK_SPECIAL;
+    };
+    return vocab;
+}
+
+server_tokens chunk_prompt(bool has_bos, const std::vector<chunk_def> & defs, const llama_tokens & tail = {}) {
+    llama_tokens tokens;
+    if (has_bos) {
+        tokens.push_back(TOK_BOS);
+    }
+
+    std::vector<server_chunk> chunks;
+    for (const auto & def : defs) {
+        server_chunk chunk;
+        chunk.id        = def.id;
+        chunk.kind      = def.source.empty() ? server_chunk::KIND_TOKENS : server_chunk::KIND_TEXT;
+        chunk.idx       = tokens.size();
+        chunk.n_tokens  = def.tokens.size();
+        chunk.source    = def.source;
+        chunk.recompute = def.recompute;
+        chunks.push_back(chunk);
+
+        tokens.insert(tokens.end(), def.tokens.begin(), def.tokens.end());
+    }
+
+    // generated tokens, not part of a chunk
+    tokens.insert(tokens.end(), tail.begin(), tail.end());
+
+    server_tokens res(tokens, false);
+    res.set_chunks(std::move(chunks));
+    return res;
+}
+
+std::string ranges_str(const server_chunk_reuse & reuse) {
+    std::string res;
+    for (const auto & r : reuse.ranges) {
+        res += "[" + std::to_string(r.idx_old) + ">" + std::to_string(r.idx_new) + ":" + std::to_string(r.n) + "]";
+    }
+    return res;
+}
+
+} // namespace
+
+static void test_prompt_chunks_reuse(testing & t) {
+    const auto vocab = chunk_vocab();
+
+    const chunk_def A = { "", { 10, 11, 12 }, "" };
+    const chunk_def B = { "", { 20, 21 },     "" };
+    const chunk_def C = { "", { 30, 31, 32 }, "" };
+    const chunk_def D = { "", { 40 },         "" };
+
+    t.test("empty cache", [&](testing & t) {
+        server_tokens cache;
+        server_tokens prompt = chunk_prompt(true, { A, B });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string(""), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 10, 11, 12, 20, 21 }));
+        t.assert_equal("chunks", (size_t) 2, prompt.get_chunks().size());
+    });
+
+    t.test("not chunked", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B });
+        server_tokens prompt(llama_tokens{ TOK_BOS, 10, 11, 12 }, false);
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string(""), ranges_str(reuse));
+        t.assert_equal("n_cache", (size_t) 6, reuse.n_cache);
+    });
+
+    t.test("same prompt", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C });
+        server_tokens prompt = chunk_prompt(true, { A, B, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:9]"), ranges_str(reuse));
+        t.assert_true("no shift", !reuse.has_shift());
+        t.assert_equal("n_tokens", (size_t) 9, reuse.n_tokens());
+    });
+
+    t.test("append", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B });
+        server_tokens prompt = chunk_prompt(true, { A, B, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:6]"), ranges_str(reuse));
+        t.assert_equal("size", (size_t) 9, prompt.size());
+    });
+
+    t.test("remove in the middle", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C, D });
+        server_tokens prompt = chunk_prompt(true, { A, C, D });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:4][6>4:4]"), ranges_str(reuse));
+        t.assert_true("shift", reuse.has_shift());
+        t.assert_equal("n_prefix", (size_t) 4, reuse.n_prefix());
+        t.assert_equal("n_tokens", (size_t) 8, reuse.n_tokens());
+    });
+
+    t.test("remove two", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C, D });
+        server_tokens prompt = chunk_prompt(true, { B, D });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:2][9>3:1]"), ranges_str(reuse));
+
+        // what the slot does with its cached tokens
+        cache.keep_ranges(reuse.ranges);
+        t.assert_true("kept tokens", cache.get_tokens() == prompt.get_tokens());
+        t.assert_true("chunks dropped", !cache.has_chunks());
+    });
+
+    t.test("remove the first chunk after BOS", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C });
+        server_tokens prompt = chunk_prompt(true, { B, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:5]"), ranges_str(reuse));
+    });
+
+    t.test("the first token stays the first token", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(false, { A, B, C });
+        server_tokens prompt = chunk_prompt(false, { B, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("nothing kept", std::string(""), ranges_str(reuse));
+
+        server_tokens prompt_same = chunk_prompt(false, { A, C });
+        const auto reuse_same = prompt_same.reuse_chunks(vocab, cache);
+        t.assert_equal("first chunk kept", std::string("[0>0:3][5>3:3]"), ranges_str(reuse_same));
+    });
+
+    t.test("BOS changed", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(false, { A, B });
+        server_tokens prompt = chunk_prompt(true,  { A, B });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("nothing kept", std::string(""), ranges_str(reuse));
+    });
+
+    t.test("new chunk in the middle", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C });
+        server_tokens prompt = chunk_prompt(true, { A, D, B, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("kept up to the new chunk", std::string("[0>0:4]"), ranges_str(reuse));
+        t.assert_equal("size", (size_t) 10, prompt.size());
+    });
+
+    t.test("recompute", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, C });
+        chunk_def B_again = B;
+        B_again.recompute = true;
+        server_tokens prompt = chunk_prompt(true, { A, B_again, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:4]"), ranges_str(reuse));
+    });
+
+    t.test("same content, earliest match", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A, B, A, C });
+        server_tokens prompt = chunk_prompt(true, { B, A, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:8]"), ranges_str(reuse));
+
+        // the first A is kept, not the second one
+        server_tokens prompt_one = chunk_prompt(true, { A, C });
+        const auto reuse_one = prompt_one.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges one", std::string("[0>0:4][9>4:3]"), ranges_str(reuse_one));
+    });
+
+    t.test("ids", [&](testing & t) {
+        const chunk_def A1 = { "a1", A.tokens, "" };
+        const chunk_def A2 = { "a2", A.tokens, "" };
+        const chunk_def C1 = { "c1", C.tokens, "" };
+
+        server_tokens cache = chunk_prompt(true, { A1, B, A2, C1 });
+
+        // the id says which one of the two is kept
+        server_tokens prompt = chunk_prompt(true, { A2, C1 });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("by id", std::string("[0>0:1][6>1:6]"), ranges_str(reuse));
+        t.assert_equal("id kept", std::string("a2"), prompt.get_chunks()[0].id);
+
+        // a chunk without id is matched by content
+        server_tokens prompt_any = chunk_prompt(true, { B, A, C });
+        const auto reuse_any = prompt_any.reuse_chunks(vocab, cache);
+        t.assert_equal("no id", std::string("[0>0:1][4>1:8]"), ranges_str(reuse_any));
+
+        // an id that is not in the cache is not a cached chunk with another id
+        const chunk_def A3 = { "a3", A.tokens, "" };
+        server_tokens cache_other = chunk_prompt(true, { B, A1, C1 });
+
+        server_tokens prompt_new = chunk_prompt(true, { A3, C1 });
+        const auto reuse_new = prompt_new.reuse_chunks(vocab, cache_other);
+        t.assert_equal("new id", std::string("[0>0:1]"), ranges_str(reuse_new));
+
+        server_tokens prompt_none = chunk_prompt(true, { A, C });
+        const auto reuse_none = prompt_none.reuse_chunks(vocab, cache_other);
+        t.assert_equal("same content without id", std::string("[0>0:1][3>1:6]"), ranges_str(reuse_none));
+
+        // the tokens at the current place are kept whatever the id is
+        server_tokens prompt_place = chunk_prompt(true, { A3, C1 });
+        const auto reuse_place = prompt_place.reuse_chunks(vocab, cache);
+        t.assert_equal("same place", std::string("[0>0:4][9>4:3]"), ranges_str(reuse_place));
+    });
+
+    t.test("changed chunk with id", [&](testing & t) {
+        const chunk_def B1     = { "b", { 20, 21, 22, 23 }, "" };
+        const chunk_def B1_new = { "b", { 20, 21, 99 },     "" };
+
+        server_tokens cache  = chunk_prompt(true, { A, B1, C });
+        server_tokens prompt = chunk_prompt(true, { B1_new, C });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        // A is removed, the start of the changed chunk is kept, C is evaluated again
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:2]"), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 20, 21, 99, 30, 31, 32 }));
+    });
+
+    t.test("generated tokens as a token chunk", [&](testing & t) {
+        server_tokens cache = chunk_prompt(true, { A, B }, { 50, 51, 52 });
+
+        // some of the generated tokens are kept, and a chunk is removed in the same request
+        const chunk_def G = { "", { 50, 51 }, "" };
+        server_tokens prompt = chunk_prompt(true, { B, G, D });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:4]"), ranges_str(reuse));
+        t.assert_equal("size", (size_t) 6, prompt.size());
+    });
+}
+
+static void test_prompt_chunks_text(testing & t) {
+    const auto vocab = chunk_vocab();
+
+    const chunk_def A = { "", { 10, 11, 12 }, "" };
+
+    // "Hello world" was generated as He|llo| wor|ld, the tokenizer gives Hello| world
+    const llama_tokens generated = { TOK_HE, TOK_LLO, TOK_WOR, TOK_LD, TOK_NL };
+
+    const chunk_def hello_world = { "", { TOK_HELLO, TOK_WORLD }, "hash of Hello world" };
+    const chunk_def newline     = { "", { TOK_NL },               "hash of newline"     };
+
+    t.test("generated text sent back as text", [&](testing & t) {
+        server_tokens cache  = chunk_prompt(true, { A }, generated);
+        server_tokens prompt = chunk_prompt(true, { A, hello_world, newline });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:9]"), ranges_str(reuse));
+        t.assert_true("generated tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 10, 11, 12, TOK_HE, TOK_LLO, TOK_WOR, TOK_LD, TOK_NL }));
+
+        const auto & chunks = prompt.get_chunks();
+        t.assert_equal("chunk idx",      (size_t) 4, chunks[1].idx);
+        t.assert_equal("chunk n_tokens", (size_t) 4, chunks[1].n_tokens);
+        t.assert_equal("next chunk idx", (size_t) 8, chunks[2].idx);
+
+        // the same request again gives the same result
+        server_tokens prompt_again = prompt.clone();
+        const auto reuse_again = prompt_again.reuse_chunks(vocab, cache);
+        t.assert_equal("ranges again", ranges_str(reuse), ranges_str(reuse_again));
+        t.assert_true("tokens again", prompt_again.get_tokens() == prompt.get_tokens());
+    });
+
+    t.test("text chunk is known by its text", [&](testing & t) {
+        // the chunk is in the cache with the generated tokens
+        const chunk_def hello_world_gen = { "", { TOK_HE, TOK_LLO, TOK_WOR, TOK_LD }, hello_world.source };
+
+        server_tokens cache  = chunk_prompt(true, { A, hello_world_gen, newline });
+        server_tokens prompt = chunk_prompt(true, { hello_world, newline });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:1][4>1:5]"), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, TOK_HE, TOK_LLO, TOK_WOR, TOK_LD, TOK_NL }));
+    });
+
+    t.test("generated text with more text", [&](testing & t) {
+        // "Hello there": He|llo is kept up to the token boundary of Hello| there
+        const chunk_def hello_there = { "", { TOK_HELLO, TOK_THERE }, "hash of Hello there" };
+
+        server_tokens cache  = chunk_prompt(true, { A }, generated);
+        server_tokens prompt = chunk_prompt(true, { A, hello_there, newline });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:6]"), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 10, 11, 12, TOK_HE, TOK_LLO, TOK_THERE, TOK_NL }));
+    });
+
+    t.test("generated text cut short", [&](testing & t) {
+        const chunk_def hello = { "", { TOK_HELLO }, "hash of Hello" };
+
+        server_tokens cache  = chunk_prompt(true, { A }, generated);
+        server_tokens prompt = chunk_prompt(true, { A, hello });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:6]"), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 10, 11, 12, TOK_HE, TOK_LLO }));
+    });
+
+    t.test("no common token boundary", [&](testing & t) {
+        // "Help": He is the same text, but Help does not end there
+        const chunk_def help = { "", { TOK_HELP }, "hash of Help" };
+
+        server_tokens cache  = chunk_prompt(true, { A }, generated);
+        server_tokens prompt = chunk_prompt(true, { A, help });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:4]"), ranges_str(reuse));
+        t.assert_true("tokens", prompt.get_tokens() == llama_tokens({ TOK_BOS, 10, 11, 12, TOK_HELP }));
+    });
+
+    t.test("token chunks are not compared as text", [&](testing & t) {
+        const chunk_def hello_world_tokens = { "", { TOK_HELLO, TOK_WORLD }, "" };
+
+        server_tokens cache  = chunk_prompt(true, { A }, generated);
+        server_tokens prompt = chunk_prompt(true, { A, hello_world_tokens });
+        const auto reuse = prompt.reuse_chunks(vocab, cache);
+
+        t.assert_equal("ranges", std::string("[0>0:4]"), ranges_str(reuse));
+    });
+
+    t.test("special tokens", [&](testing & t) {
+        const chunk_def sp_token = { "", { TOK_SPECIAL },       "hash of parsed <sp>" };
+        const chunk_def sp_plain = { "", { '<', 's', 'p', '>' }, "hash of plain <sp>"  };
+
+        // the special token is not the text that spells it
+        server_tokens cache_token = chunk_prompt(true, { A }, { TOK_SPECIAL });
+        server_tokens prompt_plain = chunk_prompt(true, { A, sp_plain });
+        t.assert_equal("plain text", std::string("[0>0:4]"), ranges_str(prompt_plain.reuse_chunks(vocab, cache_token)));
+
+        server_tokens cache_plain = chunk_prompt(true, { A }, { '<', 's', 'p', '>' });
+        server_tokens prompt_token = chunk_prompt(true, { A, sp_token });
+        t.assert_equal("special token", std::string("[0>0:4]"), ranges_str(prompt_token.reuse_chunks(vocab, cache_plain)));
+
+        // the same token is
+        server_tokens prompt_same = chunk_prompt(true, { A, sp_token });
+        t.assert_equal("same token", std::string("[0>0:5]"), ranges_str(prompt_same.reuse_chunks(vocab, cache_token)));
+    });
+}
+
+static void test_prompt_chunks_tokens(testing & t) {
+    const chunk_def A = { "a", { 10, 11, 12 }, "" };
+    const chunk_def B = { "",  { 20, 21 },     "hash of B" };
+    const chunk_def C = { "c", { 30, 31, 32 }, "" };
+
+    auto pack = [](const std::vector<char> & data) {
+        llama_tokens packed(data.size() / sizeof(llama_token));
+        memcpy(packed.data(), data.data(), data.size());
+        return packed;
+    };
+
+    t.test("keep_first", [&](testing & t) {
+        server_tokens st = chunk_prompt(true, { A, B, C }, { 50, 51 });
+        st.keep_first(st.size() - 1);
+        t.assert_equal("generated tokens only", (size_t) 3, st.get_chunks().size());
+        st.keep_first(8);
+        t.assert_equal("cut in the last chunk", (size_t) 2, st.get_chunks().size());
+        st.keep_first(6);
+        t.assert_equal("cut at a chunk end", (size_t) 2, st.get_chunks().size());
+        st.clear();
+        t.assert_true("clear", !st.has_chunks());
+    });
+
+    t.test("trim_chunks", [&](testing & t) {
+        // the chunks of a prompt that is still being processed
+        server_tokens st(llama_tokens{ TOK_BOS, 10, 11, 12, 20 }, false);
+        st.set_chunks(chunk_prompt(true, { A, B, C }).get_chunks());
+        t.assert_equal("pending", (size_t) 3, st.get_chunks().size());
+        st.trim_chunks();
+        t.assert_equal("trimmed", (size_t) 1, st.get_chunks().size());
+    });
+
+    t.test("clone", [&](testing & t) {
+        server_tokens st = chunk_prompt(true, { A, B });
+        server_tokens cl = st.clone();
+        t.assert_equal("chunks", (size_t) 2, cl.get_chunks().size());
+        t.assert_equal("id", std::string("a"), cl.get_chunks()[0].id);
+    });
+
+    t.test("serialize", [&](testing & t) {
+        server_tokens st = chunk_prompt(true, { A, B, C }, { 50, 51 });
+        server_tokens restored = server_tokens::deserialize(pack(st.serialize()), false);
+
+        t.assert_true("tokens", restored.get_tokens() == st.get_tokens());
+
+        const auto & chunks = restored.get_chunks();
+        t.assert_equal("chunks", (size_t) 3, chunks.size());
+        t.assert_equal("id",       std::string("a"),         chunks[0].id);
+        t.assert_equal("source",   std::string("hash of B"), chunks[1].source);
+        t.assert_true ("kind",     chunks[1].kind == server_chunk::KIND_TEXT && chunks[2].kind == server_chunk::KIND_TOKENS);
+        t.assert_equal("idx",      (size_t) 6,               chunks[2].idx);
+        t.assert_equal("n_tokens", (size_t) 3,               chunks[2].n_tokens);
+    });
+
+    t.test("serialize without chunks keeps the format", [&](testing & t) {
+        const llama_tokens packed = pack(server_tokens(llama_tokens{ 10, 20, 30 }, false).serialize());
+        t.assert_equal("version", 1, packed[1]);
+
+        const llama_tokens packed_chunks = pack(chunk_prompt(true, { A }).serialize());
+        t.assert_equal("version with chunks", 2, packed_chunks[1]);
+    });
+
+    t.test("serialize pending chunks", [&](testing & t) {
+        server_tokens st(llama_tokens{ TOK_BOS, 10, 11, 12, 20 }, false);
+        st.set_chunks(chunk_prompt(true, { A, B, C }).get_chunks());
+        server_tokens restored = server_tokens::deserialize(pack(st.serialize()), false);
+        t.assert_equal("complete chunks only", (size_t) 1, restored.get_chunks().size());
+    });
+
+    t.test("corrupted chunks", [&](testing & t) {
+        auto expect_throw = [](testing & t, const std::string & msg, const llama_tokens & packed) {
+            bool thrown = false;
+            try {
+                server_tokens::deserialize(packed, false);
+            } catch (const std::exception &) {
+                thrown = true;
+            }
+            t.assert_true(msg, thrown);
+        };
+
+        // marker, version, 4 tokens, no media, then 1 chunk: id "a" (5 bytes), kind, idx, n_tokens, no source
+        const std::vector<char> good = chunk_prompt(true, { A }).serialize();
+        const size_t off_kind     = 9 * sizeof(uint32_t) + 5;
+        const size_t off_idx      = off_kind + sizeof(uint32_t);
+        const size_t off_n_tokens = off_idx  + sizeof(uint32_t);
+        t.assert_equal("size",     (size_t) 60, good.size());
+        t.assert_equal("kind",     (int) server_chunk::KIND_TOKENS, (int) good[off_kind]);
+        t.assert_equal("idx",      1, (int) good[off_idx]);
+        t.assert_equal("n_tokens", 3, (int) good[off_n_tokens]);
+
+        llama_tokens truncated = pack(good);
+        truncated.pop_back();
+        expect_throw(t, "truncated", truncated);
+
+        std::vector<char> past_end = good;
+        past_end[off_n_tokens] = 4;
+        expect_throw(t, "chunk past the tokens", pack(past_end));
+
+        std::vector<char> bad_kind = good;
+        bad_kind[off_kind] = 7;
+        expect_throw(t, "unknown kind", pack(bad_kind));
+    });
+
+    t.test("format", [&](testing & t) {
+        server_tokens st = chunk_prompt(true, { A, B, C });
+        const json res = format_prompt_chunks(st, 5, true);
+        t.assert_equal("count", (size_t) 3, res.size());
+        t.assert_equal("id", std::string("a"), res[0].at("id").get<std::string>());
+        t.assert_true("no id", !res[1].contains("id"));
+        t.assert_equal("n_tokens", 2, res[1].at("n_tokens").get<int>());
+        t.assert_equal("n_cached all",  3, res[0].at("n_cached").get<int>());
+        t.assert_equal("n_cached part", 1, res[1].at("n_cached").get<int>());
+        t.assert_equal("n_cached none", 0, res[2].at("n_cached").get<int>());
+        t.assert_true("tokens", res[2].at("tokens").get<llama_tokens>() == llama_tokens({ 30, 31, 32 }));
+
+        const json res_plain = format_prompt_chunks(st, -1, false);
+        t.assert_true("no n_cached", !res_plain[0].contains("n_cached"));
+        t.assert_true("no tokens",   !res_plain[0].contains("tokens"));
+    });
+}
+
+static void test_prompt_chunks(testing & t) {
+    t.test("reuse",  test_prompt_chunks_reuse);
+    t.test("text",   test_prompt_chunks_text);
+    t.test("tokens", test_prompt_chunks_tokens);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1099,6 +1601,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("server_tokens", test_server_tokens);
+    t.test("prompt_chunks", test_prompt_chunks);
     t.test("utf8",          test_utf8);
     t.test("sse",           test_sse);
     t.test("json_helpers",  test_json_helpers);

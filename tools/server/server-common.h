@@ -158,6 +158,81 @@ bool are_lora_equal(
 std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_info> & loras);
 
 //
+// prompt chunks
+//
+
+// one chunk of a chunked prompt: a range of tokens that the client keeps or removes as a whole
+// see tokenize_prompt_chunks()
+struct server_chunk {
+    enum kind_t : uint32_t {
+        KIND_TEXT   = 0,
+        KIND_TOKENS = 1,
+        KIND_MEDIA  = 2,
+    };
+
+    std::string id; // given by the client, empty if none
+
+    kind_t kind     = KIND_TEXT;
+    size_t idx      = 0; // first token
+    size_t n_tokens = 0;
+
+    // hash of the text and options of a text chunk, empty for the other kinds
+    // the tokens of a text chunk are not always the ones that the tokenizer gives for its text,
+    // see server_tokens::reuse_chunks(), so the text is what identifies it
+    std::string source;
+
+    // start to evaluate the prompt at this chunk at the latest, only set in a request
+    bool recompute = false;
+};
+
+// what server_tokens::reuse_chunks() needs to know about the vocab
+struct server_chunk_vocab {
+    // the text of a token, with special tokens rendered
+    std::function<std::string(llama_token)> piece;
+
+    // the token is only written by parsing special tokens, plain text never gives it
+    std::function<bool(llama_token)> is_special;
+
+    server_chunk_vocab() = default;
+    server_chunk_vocab(const llama_vocab * vocab);
+};
+
+// the tokens of a cached prompt that a chunked prompt keeps, see server_tokens::reuse_chunks()
+struct server_chunk_reuse {
+    struct range {
+        size_t idx_old; // in the cached prompt
+        size_t idx_new; // in the new prompt
+        size_t n;
+    };
+
+    // in order and without overlap, in the new prompt they follow each other from the first token on
+    std::vector<range> ranges;
+
+    // size of the cached prompt
+    size_t n_cache = 0;
+
+    // tokens of the new prompt that are in the cache
+    size_t n_tokens() const {
+        return ranges.empty() ? 0 : ranges.back().idx_new + ranges.back().n;
+    }
+
+    // tokens of the new prompt that are in the cache at the same place
+    size_t n_prefix() const {
+        for (const auto & r : ranges) {
+            if (r.idx_old != r.idx_new) {
+                return r.idx_new;
+            }
+        }
+        return n_tokens();
+    }
+
+    // some of the kept tokens have to move
+    bool has_shift() const {
+        return n_prefix() < n_tokens();
+    }
+};
+
+//
 // server_tokens
 //
 
@@ -194,6 +269,11 @@ private: // disallow accessing these members directly, risking out-of-sync
     // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
     // set_token() drops the entries after the change, the next append brings them back
     std::vector<prefix_hash> hashes;
+
+    // chunks of a chunked prompt, in order and without overlap, empty if the prompt is not chunked
+    // they do not have to cover all tokens: BOS comes before the first chunk, generated tokens after the last one
+    // the chunks of the prompt of a slot can end past the tokens while the prompt is being processed
+    std::vector<server_chunk> chunks;
 
     void update_hashes();
 
@@ -266,9 +346,50 @@ public:
         map_idx_to_media.clear();
         tokens.clear();
         hashes.clear();
+        chunks.clear();
     }
 
+    // the chunks that end past n are dropped
     void keep_first(size_t n);
+
+    // append the tokens [idx, idx + n) of other, the media chunks in that range are copied
+    void push_back_range(const server_tokens & other, size_t idx, size_t n);
+
+    // number of equal tokens of [idx, idx + n_max) and of [idx_b, idx_b + n_max) in b, from the start of the ranges
+    // a media chunk is equal as a whole or not at all
+    size_t get_common_range(size_t idx, const server_tokens & b, size_t idx_b, size_t n_max) const;
+
+    //
+    // chunked prompts
+    //
+
+    bool has_chunks() const { return !chunks.empty(); }
+
+    const std::vector<server_chunk> & get_chunks() const { return chunks; }
+
+    // the chunks must be in order and must not overlap
+    void set_chunks(std::vector<server_chunk> chunks_new);
+
+    // drop the chunks that end past the tokens
+    void trim_chunks();
+
+    // match the chunks of this prompt with a cached prompt, to keep as much of the cache as possible
+    // when the client removes chunks anywhere in the prompt:
+    // - the chunks are matched in order, cached chunks can be skipped and are then removed
+    // - a chunk with an id is the cached chunk with that id, otherwise the first cached chunk with the same content
+    // - a chunk without such a cached chunk is compared with the cached tokens at the current place: all tokens that
+    //   are equal are kept, and for a text chunk also the tokens that spell the same text, up to the end of the
+    //   chunk or to the last place where both tokenizations have a token boundary
+    //   this is how text that was generated, and is sent back as text, keeps the tokens that were generated
+    // - nothing is kept after the first chunk that is not kept as a whole, or that asks to be recomputed
+    // - the first token of the cache is only kept as the first token
+    //
+    // the tokens of the kept ranges are taken from the cache, so this prompt can change
+    // if this prompt has no chunks, nothing changes and no range is returned
+    server_chunk_reuse reuse_chunks(const server_chunk_vocab & vocab, const server_tokens & cache);
+
+    // keep only the given ranges of tokens, moved to their new place; the chunks are dropped
+    void keep_ranges(const std::vector<server_chunk_reuse::range> & ranges);
 
     std::string detokenize(const llama_context * ctx, bool special) const;
 
@@ -338,7 +459,8 @@ server_tokens process_mtmd_prompt(
                                         const std::string & prompt,
                                         const std::vector<raw_buffer> & files,
                                          const mtmd_helper_init_opt & init_opt,
-                                          bool is_placeholder = false);
+                                          bool is_placeholder = false,
+                                          bool add_special = true);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
@@ -372,6 +494,37 @@ server_tokens tokenize_input_subprompt(
                                         bool add_special,
                                         bool parse_special,
                                         const mtmd_helper_init_opt & init_opt);
+
+/**
+ * tokenize the "prompt_chunks" array: one prompt made of chunks that the client can remove later
+ * each chunk is tokenized on its own, no token spans two chunks; the elements can be:
+ * - "string"                              : text
+ * - [12, 34, 56]                          : tokens
+ * - { "id": "a", "text": "string" }       : text, "parse_special" (default: false) parses the special tokens
+ * - { "id": "b", "tokens": [12, 34, 56] } : tokens
+ * - { "id": "c", "media": "base64" }      : image or audio, with the tokens that the model wraps it in
+ * the "id" is optional, a string or an integer, see server_tokens::reuse_chunks()
+ * "recompute": true evaluates the prompt again from that chunk on
+ *
+ * add_special: start with BOS if the model has one; no chunk adds BOS or EOS
+ * the space prefix that marks the start of the input goes to the first text at the start of the prompt only
+ * is_placeholder: the media is only counted, see process_mtmd_prompt()
+ */
+server_tokens tokenize_prompt_chunks(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const json & json_chunks,
+                                        bool add_special,
+                                        const mtmd_helper_init_opt & init_opt,
+                                        bool is_placeholder = false);
+
+// the tokens as they are returned by /tokenize: the token ids, or with_pieces the id and the piece of each token
+json format_tokens_response(const llama_vocab * vocab, const llama_tokens & tokens, bool with_pieces);
+
+// the chunks of a prompt as they are returned to the client
+// n_cached: tokens of the prompt that came from the cache, -1 to leave it out
+// with_tokens: include the tokens of the text and token chunks
+json format_prompt_chunks(const server_tokens & tokens, int32_t n_cached, bool with_tokens);
 
 //
 // OAI utils

@@ -352,6 +352,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // chunked prompt: the tokens of `prompt` that the task keeps, set when the task is launched
+    server_chunk_reuse chunk_reuse;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -459,6 +462,8 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+
+        chunk_reuse = {};
 
         task_prev = std::move(task);
         task.reset();
@@ -692,6 +697,9 @@ struct server_slot {
             t_last_used = ggml_time_us();
 
             state = SLOT_STATE_IDLE;
+
+            // the prompt may not have been processed to its end
+            prompt.tokens.trim_chunks();
 
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
@@ -1959,6 +1967,13 @@ private:
         }
         slot.lora = task_loras;
 
+        // chunked prompt: find what to keep of the cached prompt, the tokens of the kept chunks are taken from it
+        // a child continues from the prompt of its parent
+        slot.chunk_reuse = {};
+        if (task.tokens.has_chunks() && task.params.cache_prompt && !task.is_child()) {
+            slot.chunk_reuse = task.tokens.reuse_chunks(server_chunk_vocab(vocab), slot.prompt.tokens);
+        }
+
         // if using alora, make sure it's only a single one requested and active
         size_t alora_invocation_start = task.tokens.size();
         if (lora_all_alora(slot.lora)) {
@@ -2185,7 +2200,8 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        // the context of a chunked prompt is never shifted: the client says which chunks to remove
+        if ((!params_base.ctx_shift || slot.task->tokens.has_chunks()) && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT;
             slot.has_next_token = false;
@@ -2430,6 +2446,10 @@ private:
         res->n_prompt_tokens       = slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->n_tokens_cached       = slot.prompt.n_tokens();
+
+        if (slot.task->tokens.has_chunks()) {
+            res->prompt_chunks = format_prompt_chunks(slot.task->tokens, slot.stats.n_prompt_cached, slot.task->params.return_tokens);
+        }
         res->has_new_line          = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
@@ -2670,6 +2690,14 @@ private:
         int id_parent = parent_task.id;
 
         SRV_TRC("launching slots for parent task id_task = %d with %zu child tasks\n", id_parent, parent_task.child_tasks.size());
+
+        // chunked prompt: the children continue from the prompt of the parent, so they get the tokens that it ends up with
+        if (parent_task.tokens.has_chunks() && parent_task.params.cache_prompt) {
+            parent_task.tokens.reuse_chunks(server_chunk_vocab(vocab), parent_slot.prompt.tokens);
+            for (auto & child_task : parent_task.child_tasks) {
+                child_task.tokens = parent_task.tokens.clone();
+            }
+        }
 
         // to be called in case of failure to release all launched slots
         auto release_slots = [this, id_parent]() {
@@ -3064,7 +3092,8 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    // the prompt cache compares prefixes, it cannot tell what a chunked prompt keeps of a state
+                    if (plan.update_cache && prompt_cache && !task.tokens.has_chunks()) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -4121,7 +4150,69 @@ private:
                                     n_past = std::min(n_past, slot.alora_invocation_start - 1);
                                 }
 
-                                const auto n_cache_reuse = slot.task->params.n_cache_reuse;
+                                // chunked prompt: remove the cached chunks that are not in the new prompt, and move the ones after them
+                                // without this the common prefix is still reused, it ends at the first removed chunk
+                                if (slot.chunk_reuse.has_shift() && slot.task->n_tokens_shared == 0 && n_decision_first < 0 && slot.alora_invocation_start <= 0) {
+                                    const auto & ranges = slot.chunk_reuse.ranges;
+
+                                    // the positions must be the token indices, and the memory must allow to remove and move a part of a sequence
+                                    bool can_shift =
+                                        n_swa == 0 &&
+                                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                        llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                        slot.prompt.tokens.pos_next() == (llama_pos) slot.prompt.tokens.size();
+
+                                    if (ctx_dft) {
+                                        can_shift = can_shift &&
+                                            ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                            llama_memory_can_shift(llama_get_memory(ctx_dft));
+                                    }
+
+                                    // the cached prompt must still be the one that the ranges were made for
+                                    bool is_valid = slot.chunk_reuse.n_cache == slot.prompt.tokens.size();
+                                    for (size_t i = 0; i < ranges.size() && is_valid; i++) {
+                                        const auto & r = ranges[i];
+                                        is_valid = slot.prompt.tokens.get_common_range(r.idx_old, input_tokens, r.idx_new, r.n) == r.n;
+                                    }
+
+                                    if (!can_shift) {
+                                        SLT_WRN(slot, "%s", "the context cannot shift cached chunks - the prompt is reused up to the first removed chunk\n");
+                                    } else if (!is_valid) {
+                                        SLT_WRN(slot, "%s", "the cached prompt has changed - the prompt is reused up to the first removed chunk\n");
+                                    } else {
+                                        for (const auto & r : ranges) {
+                                            if (r.idx_old == r.idx_new) {
+                                                continue;
+                                            }
+
+                                            SLT_TRC(slot, "reusing chunks with size %zu, shifting KV cache [%zu, %zu) -> [%zu, %zu)\n", r.n, r.idx_old, r.idx_old + r.n, r.idx_new, r.idx_new + r.n);
+
+                                            // the range before this one is already in place, what is between them goes
+                                            slot.mem.seq_rm (slot.id, r.idx_new, r.idx_old);
+                                            slot.mem.seq_add(slot.id, r.idx_old, r.idx_old + r.n, (llama_pos) r.idx_new - (llama_pos) r.idx_old);
+                                        }
+
+                                        // a checkpoint is a state of the positions as they were
+                                        const int64_t n_prefix_kept = slot.chunk_reuse.n_prefix();
+                                        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
+                                            if ((*it)->n_tokens > n_prefix_kept) {
+                                                it = slot.prompt.checkpoints.erase(it);
+                                            } else {
+                                                ++it;
+                                            }
+                                        }
+
+                                        slot.prompt.tokens.keep_ranges(ranges);
+
+                                        n_past = slot.prompt.n_tokens();
+
+                                        SLT_INF(slot, "reusing chunks, n_past = %d (%zu tokens in place, %zu tokens removed)\n",
+                                                n_past, slot.chunk_reuse.n_prefix(), slot.chunk_reuse.n_cache - slot.chunk_reuse.n_tokens());
+                                    }
+                                }
+
+                                // a chunked prompt says what to reuse, it is not searched for more
+                                const auto n_cache_reuse = input_tokens.has_chunks() ? 0 : slot.task->params.n_cache_reuse;
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
@@ -4301,6 +4392,9 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+
+                        // the chunks of the new prompt, they are complete when the prompt is processed
+                        slot.prompt.tokens.set_chunks(input_tokens.get_chunks());
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5322,7 +5416,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     try {
         std::vector<server_task> tasks;
 
-        const auto & prompt = data.at("prompt");
+        // a prompt made of chunks that the client can remove later, see tokenize_prompt_chunks()
+        const bool is_chunked = data.contains("prompt_chunks");
+        if (is_chunked) {
+            if (data.contains("prompt")) {
+                throw std::invalid_argument("only one of \"prompt\" and \"prompt_chunks\" can be given");
+            }
+            if (type != SERVER_TASK_TYPE_COMPLETION || res_type != TASK_RESPONSE_TYPE_NONE) {
+                throw std::invalid_argument("\"prompt_chunks\" is only supported by the /completion endpoint");
+            }
+        }
+
+        const auto & prompt = is_chunked ? data.at("prompt_chunks") : data.at("prompt");
         // TODO: this log can become very long, put it behind a flag or think about a more compact format
         //SRV_DBG("Prompt: %s\n", prompt.is_string() ? prompt.get<std::string>().c_str() : prompt.dump(2).c_str());
 
@@ -5339,7 +5444,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (is_chunked) {
+            // BOS is a setting of the request, it is not part of a chunk
+            const bool add_special = json_value(data, "add_special", true);
+            inputs.push_back(tokenize_prompt_chunks(ctx_server.vocab, ctx_server.mctx, prompt, add_special, ctx_server.init_opt));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -6430,6 +6539,34 @@ void server_routes::init_routes() {
         auto res = create_response();
         const json body = json::parse(req.body);
         json tokens_response = json::array();
+        if (body.count("prompt_chunks") != 0) {
+            // the same chunks as for /completion, with the tokens of each chunk
+            // the tokens of a completion can differ where it reuses tokens of its cache, see server_tokens::reuse_chunks()
+            const bool add_special = json_value(body, "add_special", false);
+            const bool with_pieces = json_value(body, "with_pieces", false);
+
+            if (body.count("content") != 0) {
+                res->error(format_error_response("only one of \"content\" and \"prompt_chunks\" can be given", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            server_tokens tokens;
+            try {
+                tokens = tokenize_prompt_chunks(ctx_server.vocab, ctx_server.mctx, body.at("prompt_chunks"), add_special, ctx_server.init_opt, true);
+            } catch (const std::exception & e) {
+                res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+
+            const llama_tokens text_tokens = tokens.get_text_tokens();
+
+            res->ok(json{
+                {"tokens",        format_tokens_response(ctx_server.vocab, text_tokens, with_pieces)},
+                {"n_tokens",      tokens.size()},
+                {"prompt_chunks", format_prompt_chunks(tokens, -1, true)},
+            });
+            return res;
+        }
         if (body.count("content") != 0) {
             const bool add_special = json_value(body, "add_special", false);
             const bool parse_special = json_value(body, "parse_special", true);
@@ -6437,30 +6574,7 @@ void server_routes::init_routes() {
 
             llama_tokens tokens = tokenize_mixed(ctx_server.vocab, body.at("content"), add_special, parse_special);
 
-            if (with_pieces) {
-                for (const auto& token : tokens) {
-                    std::string piece = common_token_to_piece(ctx_server.vocab, token);
-                    json piece_json;
-
-                    // Check if the piece is valid UTF-8
-                    if (is_valid_utf8(piece)) {
-                        piece_json = piece;
-                    } else {
-                        // If not valid UTF-8, store as array of byte values
-                        piece_json = json::array();
-                        for (unsigned char c : piece) {
-                            piece_json.push_back(static_cast<int>(c));
-                        }
-                    }
-
-                    tokens_response.push_back({
-                        {"id", token},
-                        {"piece", piece_json}
-                    });
-                }
-            } else {
-                tokens_response = tokens;
-            }
+            tokens_response = format_tokens_response(ctx_server.vocab, tokens, with_pieces);
         }
 
         res->ok(json{{"tokens", std::move(tokens_response)}});

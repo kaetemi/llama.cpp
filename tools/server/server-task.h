@@ -431,6 +431,9 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<completion_token_output> probs_output;
     std::vector<std::string>  response_fields;
 
+    // the chunks of a chunked prompt, see format_prompt_chunks(); null if the prompt is not chunked
+    json prompt_chunks;
+
     task_params generation_params;
 
     // response formatting

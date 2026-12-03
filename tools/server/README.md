@@ -527,6 +527,37 @@ Multiple prompts are also supported. In this case, the completion result will be
 
 Note for `multimodal_data` in JSON object prompts. This should be an array of strings, containing base64 encoded multimodal data such as images and audio. There must be an identical number of MTMD media markers in the string prompt element which act as placeholders for the data provided to this parameter. The multimodal data files will be substituted in order. The marker string (e.g. `<__media__>`) can be found by calling `mtmd_default_marker()` defined in [the MTMD C API](https://github.com/ggml-org/llama.cpp/blob/5fd160bbd9d70b94b5b11b0001fd7f477005e4a0/tools/mtmd/mtmd.h#L87). A client *must not* specify this field unless the server has the multimodal capability. Clients should check `/models` or `/v1/models` for the `multimodal` capability before a multimodal request.
 
+`prompt_chunks`: Provide the prompt as an array of chunks instead of `prompt`, for a client that removes parts of a long prompt as it goes: the chunks that the next request leaves out are removed from the KV cache, and the chunks after them are moved to their new place instead of being evaluated again. Only for this endpoint, only one prompt per request. A chunk is one of:
+
+  - A string: `"text"`
+  - A sequence of tokens: `[12, 34, 56]`
+  - A JSON object with exactly one of `text`, `tokens` and `media` (base64 encoded image or audio, the chunk includes the tokens that the model puts around it): `{ "id": "line-12", "text": "text" }`
+
+  A JSON object chunk can also have:
+
+  - `id`: A string or an integer, unique in the request. A chunk with an `id` is the cached chunk with the same `id`. A chunk without `id` is the first cached chunk with the same content, after the chunks that are already matched: of two cached chunks with the same content, the first one is kept. A chunk with an `id` that the cache does not know can only be a cached chunk without `id`.
+  - `parse_special`: Tokenize the special tokens in `text`, otherwise they are plain text. Default: `false`
+  - `recompute`: Evaluate the prompt again from this chunk on, also if it is in the cache. Default: `false`
+
+  How the chunks become tokens:
+
+  - Every chunk is tokenized on its own, no token spans two chunks. No chunk adds a `BOS` or `EOS` token.
+  - `add_special` (a field of the request, default: `true`) starts the prompt with a `BOS` token, if the model has one. It is not part of a chunk, so it stays when the first chunk is removed.
+  - The space that some tokenizers insert at the start of the input is only inserted for the first text of the prompt. The lines of a text, one chunk each, give the same tokens as the whole text does, when no token of the whole text spans a line break. The same text can have other tokens at the start of the prompt than after another chunk.
+
+  How the cache is reused:
+
+  - The chunks are matched with the cached chunks in order. Cached chunks that are skipped are removed. The order of chunks cannot change.
+  - A chunk that is not in the cache is compared with the cache at its place: the tokens that are the same are kept, and for a text chunk also the tokens that spell the same text, up to the end of the chunk or to the last place where the tokenizer has a token boundary as well. This is how text that the model generated keeps its tokens when the client sends it back as text, as a chunk of its own or added to the last chunk. The tokens can be other tokens than the tokenizer gives for that text.
+  - Everything after the first chunk that is new or has changed is evaluated again, and so is everything after a chunk with `recompute`.
+  - The first token of the context is never moved. Without a `BOS` token, the cache is only reused when the first chunk is still the first chunk.
+  - A chunk that is kept keeps its tokens. Its hidden state was computed with the removed chunks before it, so the output is not the same as for a prompt that never had them. Use `recompute` on the first chunk after a removal to get that output.
+  - Chunks are moved by shifting positions in the KV cache, which loses a little precision each time, more with the default 16-bit cache type than with `--cache-type-k f32`. Removing several chunks in one request is one shift.
+  - The context is never shifted while generating, also with `--context-shift`: generation stops when the context is full.
+  - If the context cannot shift (multimodal position encodings, sliding window attention, recurrent models), the prompt is reused up to the first removed chunk.
+  - The prompt cache (`--cache-ram`) is not used for these requests. With more than one slot, use `id_slot` to stay on the slot that has the chunks.
+  - Saving a slot saves its chunks, see `/slots/{id_slot}?action=save`.
+
 `temperature`: Adjust the randomness of the generated text. Default: `0.8`
 
 `dynatemp_range`: Dynamic temperature range. The final temperature will be in the range of `[temperature - dynatemp_range; temperature + dynatemp_range]` Default: `0.0`, which is disabled.
@@ -688,6 +719,7 @@ These words will not be included in the completion, so make sure to add them to 
   - `word`: Stopped due to encountering a stopping word from `stop` JSON array provided
 - `stopping_word`: The stopping word encountered which stopped the generation (or "" if not stopped due to a stopping word)
 - `timings`: Hash of timing information about the completion such as the number of tokens `predicted_per_second`
+- `prompt_chunks`: Only for a request with `prompt_chunks`: one object per chunk, in the order of the request, with its `id` (if it has one), `n_tokens`, and `n_cached`, the number of its tokens that came from the cache. With `return_tokens`, also the `tokens` of the text and token chunks, which a later request can send back as a token chunk.
 - `tokens_cached`: Number of tokens from the prompt which could be re-used from previous completion
 - `tokens_evaluated`: Number of tokens evaluated in total from the prompt
 - `truncated`: Boolean indicating if the context size was exceeded during generation, i.e. the number of tokens provided in the prompt (`tokens_evaluated`) plus tokens generated (`tokens predicted`) exceeded the context size (`n_ctx`)
@@ -704,6 +736,8 @@ These words will not be included in the completion, so make sure to add them to 
 `parse_special`: (Optional) Boolean indicating if special tokens should be tokenized. When `false` special tokens are treated as plaintext.  Default: `true`
 
 `with_pieces`: (Optional) Boolean indicating whether to return token pieces along with IDs.  Default: `false`
+
+`prompt_chunks`: (Optional) Tokenize the chunks of a prompt instead of `content`, in the same way as `/completion` does, see `prompt_chunks` there. `add_special` starts the tokens with a `BOS` token, `parse_special` is an option of each chunk. The response also has `n_tokens`, the number of tokens including the tokens of media, and `prompt_chunks`, with the `id`, `n_tokens` and `tokens` of each chunk. A completion can keep other tokens for text that it finds in its cache.
 
 **Response:**
 
