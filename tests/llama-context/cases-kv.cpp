@@ -739,6 +739,98 @@ struct case_state_restore_fragmented : ctx_test {
 };
 
 //
+// shift
+//
+
+// - decode the prompt, remove a range of tokens in the middle and shift the tokens after it
+// - save the state right away and restore it in a second context
+// - decode the same token in both contexts
+// the keys are rotated to their new positions by the next decode only, a state that is saved
+// before that must hold the rotated keys as well
+struct case_state_shift : ctx_test {
+    const char * name() const override { return "shift"; }
+
+    const char * description() const override {
+        return "a state saved after a position shift continues as the shifted sequence";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_seq_max = 1;
+
+        // ctx shifts and saves, ctx_load continues from the saved state
+        llama_context_ptr ctx      = mr.ctx(opts);
+        llama_context_ptr ctx_load = mr.ctx(opts);
+        if (!ctx || !ctx_load) {
+            return case_result::fail();
+        }
+
+        auto * mem = llama_get_memory(ctx.get());
+        if (!mem || !llama_memory_can_shift(mem)) {
+            return case_result::skip("the memory cannot shift");
+        }
+
+        const llama_pos n_tokens = (llama_pos) std::min<size_t>(64, mr.tokens.size());
+        if (n_tokens < 8) {
+            return case_result::skip("the prompt is too short");
+        }
+
+        if (!decode_seq(ctx.get(), mr.tokens, 0, n_tokens, 0, true)) {
+            TLOG_ERR("%s: failed to decode the prompt\n", __func__);
+            return case_result::fail();
+        }
+
+        // remove [p0, p1) and move the tokens after it to p0
+        const llama_pos p0 = n_tokens / 4;
+        const llama_pos p1 = n_tokens / 2;
+        const llama_pos n_discard = p1 - p0;
+
+        if (!llama_memory_seq_rm(mem, 0, p0, p1)) {
+            return case_result::skip("the memory cannot remove a part of a sequence");
+        }
+        llama_memory_seq_add(mem, 0, p1, -1, -n_discard);
+
+        TLOG_INF("%s: removed [%d, %d) and shifted [%d, %d) by %d\n", __func__, p0, p1, p1, n_tokens, -n_discard);
+
+        std::vector<uint8_t> state;
+        if (!get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            return case_result::fail();
+        }
+
+        if (!set_seq_state(ctx_load.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, state)) {
+            TLOG_ERR("%s: failed to restore the shifted state\n", __func__);
+            return case_result::fail();
+        }
+
+        const llama_pos   pos   = n_tokens - n_discard;
+        const llama_token token = gen_token(n_vocab, 0, pos);
+
+        if (!decode_one(ctx.get(), token, pos, 0) || !decode_one(ctx_load.get(), token, pos, 0)) {
+            TLOG_ERR("%s: failed to decode after the shift\n", __func__);
+            return case_result::fail();
+        }
+
+        const float * logits      = llama_get_logits(ctx.get());
+        const float * logits_load = llama_get_logits(ctx_load.get());
+        if (!logits || !logits_load) {
+            TLOG_ERR("%s: missing logits after the shift\n", __func__);
+            return case_result::fail();
+        }
+
+        const logits_diff diff = compare_logits(logits, logits_load, n_vocab);
+
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD,
+                "the logits of the restored state differ from the shifted sequence: nmse " + std::to_string(diff.nmse()));
+
+        TLOG_INF("%s: the restored state continued identically to the shifted sequence, nmse %g\n", __func__, diff.nmse());
+
+        return case_result::pass();
+    }
+};
+
+//
 // no_alloc
 //
 
@@ -859,6 +951,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_failure>());
     cases.push_back(std::make_unique<case_state_rotation>());
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
+    cases.push_back(std::make_unique<case_state_shift>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
 

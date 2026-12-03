@@ -3854,6 +3854,9 @@ size_t llama_context::state_get_size() {
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
     llama_io_write_host io(dst, size);
     try {
+        // the saved state must hold the shifts and copies that the next decode would apply
+        memory_update(false);
+
         return state_write_data(io);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
@@ -3896,6 +3899,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
     }
 
     try {
+        // the saved state must hold the shifts and copies that the next decode would apply
+        memory_update(false);
+
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
@@ -3999,6 +4005,9 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
     file.write_u32((uint32_t) n_token_count);
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
 
+    // the saved state must hold the shifts and copies that the next decode would apply
+    memory_update(false);
+
     // save the context state using stream saving
     llama_io_write_file io(&file);
     state_write_data(io);
@@ -4069,6 +4078,9 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     // save the prompt
     file.write_u32((uint32_t) n_token_count);
     file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+
+    // the saved state must hold the shifts and copies that the next decode would apply
+    memory_update(false);
 
     // save the context state using stream saving
     llama_io_write_file io(&file);
