@@ -1320,6 +1320,30 @@ extern "C" {
                             bool   add_special,
                             bool   parse_special);
 
+    // no flags: plain text, at the start of the input
+    #define LLAMA_TOKENIZE_FLAGS_NONE 0
+
+    // allow to add BOS and EOS tokens if model is configured to do so
+    #define LLAMA_TOKENIZE_FLAGS_ADD_SPECIAL 1
+
+    // allow tokenizing special and/or control tokens which otherwise are not exposed and treated as plaintext
+    #define LLAMA_TOKENIZE_FLAGS_PARSE_SPECIAL 2
+
+    // the text continues the text before it, it is not the start of the input:
+    // do not insert the space prefix that some vocabs add at the start of the input
+    #define LLAMA_TOKENIZE_FLAGS_CONTINUE 4
+
+    typedef uint32_t llama_tokenize_flags;
+
+    /// @details Same as llama_tokenize(), with flags instead of the add_special and parse_special arguments.
+    LLAMA_API int32_t llama_tokenize_ext(
+        const struct llama_vocab * vocab,
+                      const char * text,
+                         int32_t   text_len,
+                     llama_token * tokens,
+                         int32_t   n_tokens_max,
+            llama_tokenize_flags   flags);
+
     // Token Id -> Piece.
     // Uses the vocabulary in the provided context.
     // Does not write null terminator to the buffer.

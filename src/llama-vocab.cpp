@@ -1077,7 +1077,8 @@ struct llm_tokenizer_ugm_session {
      * After processing the whole sequence we backtrack from the end to get
      * the best tokenization.
     */
-    void tokenize(const std::string & text, std::vector<llama_token> & output) {
+    // prepend_space: allow the space prefix of the vocab, false for text that continues the text before it
+    void tokenize(const std::string & text, std::vector<llama_token> & output, bool prepend_space = true) {
         // get current size of output (for reversal later)
         size_t output_size = output.size();
 
@@ -1089,13 +1090,13 @@ struct llm_tokenizer_ugm_session {
                 for (const uint32_t cpt : unicode_cpts_normalize_nfc(unicode_cpts_from_utf8(text))) {
                     canonical += unicode_cpt_to_utf8(cpt);
                 }
-                normalize(canonical, &normalized);
+                normalize(canonical, &normalized, prepend_space);
             } catch (const std::invalid_argument &) {
                 // Use the existing UGM normalization path for malformed input.
-                normalize(text, &normalized);
+                normalize(text, &normalized, prepend_space);
             }
         } else {
-            normalize(text, &normalized);
+            normalize(text, &normalized, prepend_space);
         }
         size_t input_len = normalized.size();
         if (input_len == 0) {
@@ -1185,13 +1186,13 @@ private:
         size_t consumed_input;
     };
 
-    void normalize(const std::string& input, std::string * normalized) {
+    void normalize(const std::string& input, std::string * normalized, bool prepend_space) {
         normalized->clear();
         normalized->reserve(input.size() * 3);
 
         const std::string space = vocab.get_escape_whitespaces() ? escaped_space : " ";
 
-        const bool shall_prepend_space = !vocab.get_treat_whitespace_as_suffix() && vocab.get_add_space_prefix();
+        const bool shall_prepend_space = !vocab.get_treat_whitespace_as_suffix() && vocab.get_add_space_prefix() && prepend_space;
         const bool shall_append_space  =  vocab.get_treat_whitespace_as_suffix() && vocab.get_add_space_prefix();
         const bool shall_merge_spaces  =  vocab.get_remove_extra_whitespaces();
 
@@ -2214,7 +2215,8 @@ struct llama_vocab::impl {
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+                         bool   continuation = false) const;
 
     int32_t tokenize(
                    const char * text,
@@ -3815,7 +3817,8 @@ static std::string llama_decode_text(const std::string & text) {
 std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
+        bool parse_special,
+        bool continuation) const {
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -3835,7 +3838,8 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 // tokenizer.encode('', add_special_tokens=False) returns []
 
                 const bool prepend_first = metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST;
-                bool prepend_space = add_space_prefix;
+                // text that continues the text before it has no space prefix, until a special token
+                bool prepend_space = add_space_prefix && !continuation;
 
                 if (add_special && add_bos) {
                     GGML_ASSERT(special_bos_id != LLAMA_TOKEN_NULL);
@@ -3902,7 +3906,7 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                         }
 
                         // Metaspace prepend_scheme "first": add U+2581 only at the start of the input
-                        if (metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST &&
+                        if (metaspace_prepend_scheme == LLAMA_METASPACE_PREPEND_SCHEME_FIRST && !continuation &&
                             &fragment == &fragment_buffer.front() && text.rfind(escaped_space, 0) != 0) {
                             text.insert(0, escaped_space);
                         }
@@ -3963,7 +3967,8 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 #ifdef PRETOKENIZERDEBUG
                         LLAMA_LOG_WARN("TT: (%ld %ld %ld) '%s'\n", text.length(), fragment.offset, fragment.length, text.c_str());
 #endif
-                        session.tokenize(text, output);
+                        // text that continues the text before it has no space prefix, until a special token
+                        session.tokenize(text, output, !continuation || &fragment != &fragment_buffer.front());
                     } else { // if (fragment.type == FRAGMENT_BUFFER_VARIANT_TYPE_TOKEN)
                         output.push_back(fragment.token);
                     }
@@ -4654,8 +4659,9 @@ int32_t llama_vocab::tokenize(
                  llama_token * tokens,
                      int32_t   n_tokens_max,
                         bool   add_special,
-                        bool   parse_special) const {
-    auto res = tokenize(std::string(text, text_len), add_special, parse_special);
+                        bool   parse_special,
+                        bool   continuation) const {
+    auto res = tokenize(std::string(text, text_len), add_special, parse_special, continuation);
     if (res.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         LLAMA_LOG_ERROR("%s: tokenization result size %zu exceeds int32_t limit\n", __func__, res.size());
         return std::numeric_limits<int32_t>::min();
@@ -4676,8 +4682,9 @@ int32_t llama_vocab::tokenize(
 std::vector<llama_token> llama_vocab::tokenize(
         const std::string & raw_text,
         bool add_special,
-        bool parse_special) const {
-    return pimpl->tokenize(raw_text, add_special, parse_special);
+        bool parse_special,
+        bool continuation) const {
+    return pimpl->tokenize(raw_text, add_special, parse_special, continuation);
 }
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
@@ -4835,6 +4842,19 @@ int32_t llama_tokenize(
                         bool   add_special,
                         bool   parse_special) {
     return vocab->tokenize(text, text_len, tokens, n_tokens_max, add_special, parse_special);
+}
+
+int32_t llama_tokenize_ext(
+    const struct llama_vocab * vocab,
+                  const char * text,
+                     int32_t   text_len,
+                 llama_token * tokens,
+                     int32_t   n_tokens_max,
+        llama_tokenize_flags   flags) {
+    return vocab->tokenize(text, text_len, tokens, n_tokens_max,
+        (flags & LLAMA_TOKENIZE_FLAGS_ADD_SPECIAL)   != 0,
+        (flags & LLAMA_TOKENIZE_FLAGS_PARSE_SPECIAL) != 0,
+        (flags & LLAMA_TOKENIZE_FLAGS_CONTINUE)      != 0);
 }
 
 int32_t llama_token_to_piece(

@@ -188,12 +188,15 @@ struct llama_vocab {
                   llama_token * tokens,
                       int32_t   n_tokens_max,
                          bool   add_special,
-                         bool   parse_special) const;
+                         bool   parse_special,
+                         bool   continuation = false) const;
 
+    // continuation: the text continues the text before it, see LLAMA_TOKENIZE_FLAGS_CONTINUE
     std::vector<llama_token> tokenize(
             const std::string & raw_text,
                          bool   add_special,
-                         bool   parse_special = false) const;
+                         bool   parse_special = false,
+                         bool   continuation = false) const;
 
     // does not write null-terminator to buf
     int32_t token_to_piece(

@@ -1874,17 +1874,23 @@ std::vector<llama_token> common_tokenize(
     const struct llama_vocab * vocab,
            const std::string & text,
                         bool   add_special,
-                        bool   parse_special) {
+                        bool   parse_special,
+                        bool   continuation) {
+    const llama_tokenize_flags flags =
+        (add_special   ? LLAMA_TOKENIZE_FLAGS_ADD_SPECIAL   : 0) |
+        (parse_special ? LLAMA_TOKENIZE_FLAGS_PARSE_SPECIAL : 0) |
+        (continuation  ? LLAMA_TOKENIZE_FLAGS_CONTINUE      : 0);
+
     // upper limit for the number of tokens
     int n_tokens = text.length() + 2 * add_special;
     std::vector<llama_token> result(n_tokens);
-    n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+    n_tokens = llama_tokenize_ext(vocab, text.data(), text.length(), result.data(), result.size(), flags);
     if (n_tokens == std::numeric_limits<int32_t>::min()) {
         throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
     }
     if (n_tokens < 0) {
         result.resize(-n_tokens);
-        int check = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+        int check = llama_tokenize_ext(vocab, text.data(), text.length(), result.data(), result.size(), flags);
         GGML_ASSERT(check == -n_tokens);
     } else {
         result.resize(n_tokens);
